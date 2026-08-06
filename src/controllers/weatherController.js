@@ -14,14 +14,13 @@ const handleWeatherQuest = async (req, res) => {
       history = [];
     }
   }
+  // A JSON string literal ("foo") parses fine but then crashes on .map
+  if (!Array.isArray(history)) history = [];
 
   const audioFile = req.file;
 
-  // These logs will appear in your terminal where you run 'node index.js'
-  console.log("--- New Request Received ---");
-  console.log("Input:", input);
-  console.log("Audio provided:", !!audioFile);
-  console.log("History Length:", history ? history.length : 0);
+  // B31: don't log raw user input; metadata is enough
+  console.log(`[Weather] New request — audio: ${!!audioFile}, history: ${history ? history.length : 0} turns`);
 
   if (!input && !audioFile) {
     return res.status(400).json({ 
@@ -36,7 +35,7 @@ const handleWeatherQuest = async (req, res) => {
 
   try {
     console.log("Calling weather agent service...");
-    const content = await runWeatherQuest(input, history, audioFile);
+    const content = await runWeatherQuest(input, history, audioFile, req.user.id);
     
     console.log("Agent response generated successfully.");
     res.status(200).json({
@@ -47,10 +46,12 @@ const handleWeatherQuest = async (req, res) => {
     });
   } catch (error) {
     console.error("CRITICAL ERROR in Weather Controller:", error.message);
-    res.status(500).json({
+    const status = error.statusCode || 500;
+    // B24: never leak internal error details on 5xx
+    res.status(status).json({
       status: 'error',
       message: 'Failed to process weather request',
-      error: error.message
+      ...(status < 500 && { error: error.message })
     });
   }
 };

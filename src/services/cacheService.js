@@ -1,7 +1,11 @@
 const { redisClient } = require('../config/redis');
 
 /**
- * Cache Service to handle Redis operations
+ * Cache Service to handle Redis operations.
+ *
+ * NOTE: kept intentionally, but currently has no consumers. Candidate use:
+ * caching sessionManager.isSessionActive checks to avoid B13's per-request
+ * DB hit (with explicit invalidation on logout/revoke).
  */
 const cacheService = {
   /**

@@ -11,6 +11,7 @@ const CONCURRENCY = 2;
 const REQUEST_TIMEOUT = 60000;
 
 const { AI_API_BASE } = require('../config/constants');
+const vertexVectorSearchService = require('./vertexVectorSearchService');
 
 const ANALYZE_FRAME_API = `${AI_API_BASE}/analyze-frame`;
 
@@ -132,18 +133,6 @@ class CustomModelVideoService {
     await fs.mkdir(this.outputDir, { recursive: true });
   }
 
-  async cleanOldFrames(videoName) {
-    const files = await fs.readdir(this.framesDir);
-
-    await Promise.all(
-      files
-        .filter(file => file.startsWith(videoName))
-        .map(file =>
-          fs.unlink(path.join(this.framesDir, file)).catch(() => {})
-        )
-    );
-  }
-
   async processVideo(videoPath, videoId) {
     await this.init();
 
@@ -160,171 +149,205 @@ class CustomModelVideoService {
       `${videoName}.mp3`
     );
 
-    await this.cleanOldFrames(videoName);
-
     console.log('==================================================');
     console.log('[START] Video Processing (Local AI Pipeline)');
     console.log(`[VIDEO] ${videoPath}`);
     console.log(`[VIDEO ID] ${videoId}`);
     console.log('==================================================');
 
-    /*
-      STEP 1 - FRAMES
-    */
-    console.log('[STEP 1/5] Extracting Frames (1 FPS)...');
+    try {
+      /*
+        STEP 1 - FRAMES
+      */
+      console.log('[STEP 1/5] Extracting Frames (1 FPS)...');
 
-    await runCommand('ffmpeg', [
-      '-y',
-      '-i',
-      videoPath,
-      '-vf',
-      'fps=1',
-      framePattern
-    ]);
+      await runCommand('ffmpeg', [
+        '-y',
+        '-i',
+        videoPath,
+        '-vf',
+        'fps=1',
+        framePattern
+      ]);
 
-    console.log('[DONE] Frames Extracted');
+      console.log('[DONE] Frames Extracted');
 
-    /*
-      STEP 2 - AUDIO
-    */
-    console.log('[STEP 2/5] Extracting Audio...');
+      /*
+        STEP 2 - AUDIO
+      */
+      console.log('[STEP 2/5] Extracting Audio...');
 
-    await runCommand('ffmpeg', [
-      '-y',
-      '-i',
-      videoPath,
-      '-q:a',
-      '0',
-      '-map',
-      'a?',
-      audioPath
-    ]);
+      try {
+        await runCommand('ffmpeg', [
+          '-y',
+          '-i',
+          videoPath,
+          '-q:a',
+          '0',
+          '-map',
+          'a?',
+          audioPath
+        ]);
 
-    console.log('[DONE] Audio Extracted');
+        console.log('[DONE] Audio Extracted');
+      } catch (error) {
+        // Audio extraction failed (maybe no audio track). Continue without it,
+        // mirroring the V2 pipeline.
+        console.warn('[WARN] No audio track found; continuing without audio.');
+      }
 
-    /*
-      STEP 3 - TRANSCRIPT
-    */
-    console.log('[STEP 3/5] Audio Transcription...');
-    const transcript = 'Transcript not enabled for local pipeline yet.';
-    console.log('[DONE] Transcript Placeholder Ready');
+      /*
+        STEP 3 - TRANSCRIPT
+      */
+      console.log('[STEP 3/5] Audio Transcription...');
+      const transcript = 'Transcript not enabled for local pipeline yet.';
+      console.log('[DONE] Transcript Placeholder Ready');
 
-    /*
-      STEP 4 - FRAME PROCESSING
-    */
-    const files = (await fs.readdir(this.framesDir))
-      .filter(file =>
-        file.startsWith(videoName) &&
-        file.endsWith('.jpg')
-      )
-      .sort();
+      /*
+        STEP 4 - FRAME PROCESSING
+      */
+      const files = (await fs.readdir(this.framesDir))
+        .filter(file =>
+          file.startsWith(videoName) &&
+          file.endsWith('.jpg')
+        )
+        .sort();
 
-    console.log(`[STEP 4/5] Found ${files.length} frames`);
-    console.log(`[INFO] Concurrency = ${CONCURRENCY}`);
+      console.log(`[STEP 4/5] Found ${files.length} frames`);
+      console.log(`[INFO] Concurrency = ${CONCURRENCY}`);
 
-    const frames = [];
+      const frames = [];
 
-    await Promise.all(
-      files.map((file, index) =>
-        this.limit(async () => {
-          const frameStart = Date.now();
+      await Promise.all(
+        files.map((file, index) =>
+          this.limit(async () => {
+            const frameStart = Date.now();
 
-          const framePath = path.join(
-            this.framesDir,
-            file
-          );
-
-          const timestamp = index;
-
-          console.log(`\n[FRAME START] ${file} @ ${timestamp}s`);
-
-          try {
-            const analysis = await retry(() =>
-              callAnalyzeFrameAPI(framePath)
+            const framePath = path.join(
+              this.framesDir,
+              file
             );
 
-            const visualEmbedding = normalizeVector(analysis.image_embedding || []);
-            const textualEmbedding = normalizeVector(analysis.text_embedding || []);
+            const timestamp = index;
 
-            if (!visualEmbedding.length) {
-              throw new Error(
-                'Invalid visual embedding received'
+            console.log(`\n[FRAME START] ${file} @ ${timestamp}s`);
+
+            try {
+              const analysis = await retry(() =>
+                callAnalyzeFrameAPI(framePath)
               );
-            }
 
-            if (!textualEmbedding.length) {
-              throw new Error(
-                'Invalid textual embedding received'
+              const visualEmbedding = normalizeVector(analysis.image_embedding || []);
+              const textualEmbedding = normalizeVector(analysis.text_embedding || []);
+
+              if (!visualEmbedding.length) {
+                throw new Error(
+                  'Invalid visual embedding received'
+                );
+              }
+
+              if (!textualEmbedding.length) {
+                throw new Error(
+                  'Invalid textual embedding received'
+                );
+              }
+
+              frames.push({
+                id: `${videoId}_f${index}`,
+                timestamp,
+                frameFile: file,
+
+                caption: analysis.caption || '',
+                ocrText: analysis.ocr || '',
+
+                visualEmbedding,
+                textualEmbedding
+              });
+
+              const sec = (
+                (Date.now() - frameStart) /
+                1000
+              ).toFixed(1);
+
+              console.log(
+                `[FRAME DONE] ${file} (${sec}s)`
               );
+            } catch (error) {
+              console.log(
+                `[FRAME FAILED] ${file}`
+              );
+              console.log(error.message);
             }
+          })
+        )
+      );
 
-            frames.push({
-              id: `${videoId}_f${index}`,
-              timestamp,
-              frameFile: file,
+      frames.sort((a, b) => a.timestamp - b.timestamp);
 
-              caption: analysis.caption || '',
-              ocrText: analysis.ocr || '',
+      /*
+        STEP 5 - SAVE
+      */
+      console.log('\n[STEP 5/5] Saving JSON (Streaming)...');
 
-              visualEmbedding,
-              textualEmbedding
-            });
+      const output = {
+        id: `${videoId}_meta`,
+        videoId,
+        transcript,
+        totalFrames: frames.length,
+        processedAt: new Date().toISOString(),
+        frames
+      };
 
-            const sec = (
-              (Date.now() - frameStart) /
-              1000
-            ).toFixed(1);
+      const outputPath = path.join(
+        this.outputDir,
+        `${videoName}.json`
+      );
 
-            console.log(
-              `[FRAME DONE] ${file} (${sec}s)`
-            );
-          } catch (error) {
-            console.log(
-              `[FRAME FAILED] ${file}`
-            );
-            console.log(error.message);
-          }
-        })
-      )
-    );
+      // Use streaming write to avoid "Invalid string length" error
+      await streamWriteJson(outputPath, output);
 
-    frames.sort((a, b) => a.timestamp - b.timestamp);
+      // Index frames in Vertex Vector Search so chat-custom can find this video (B14).
+      // Textual (caption-space) embeddings are indexed — text queries are the
+      // primary chat path. Skipped with a warning when INDEX_ID is unset.
+      try {
+        const datapoints = frames
+          .filter(f => f.textualEmbedding.length > 0)
+          .map(f => ({ datapointId: f.id, featureVector: f.textualEmbedding }));
+        await vertexVectorSearchService.upsertDatapoints(datapoints);
+      } catch (err) {
+        console.error('[INDEX] Failed to upsert frame embeddings:', err.message);
+      }
 
-    /*
-      STEP 5 - SAVE
-    */
-    console.log('\n[STEP 5/5] Saving JSON (Streaming)...');
+      const totalTime = (
+        (Date.now() - startedAt) /
+        1000
+      ).toFixed(1);
 
-    const output = {
-      id: `${videoId}_meta`,
-      videoId,
-      transcript,
-      totalFrames: frames.length,
-      processedAt: new Date().toISOString(),
-      frames
-    };
+      console.log('==================================================');
+      console.log('[COMPLETE]');
+      console.log(`[FRAMES SAVED] ${frames.length}`);
+      console.log(`[OUTPUT] ${outputPath}`);
+      console.log(`[TOTAL TIME] ${totalTime}s`);
+      console.log('==================================================');
 
-    const outputPath = path.join(
-      this.outputDir,
-      `${videoName}.json`
-    );
-
-    // Use streaming write to avoid "Invalid string length" error
-    await streamWriteJson(outputPath, output);
-
-    const totalTime = (
-      (Date.now() - startedAt) /
-      1000
-    ).toFixed(1);
-
-    console.log('==================================================');
-    console.log('[COMPLETE]');
-    console.log(`[FRAMES SAVED] ${frames.length}`);
-    console.log(`[OUTPUT] ${outputPath}`);
-    console.log(`[TOTAL TIME] ${totalTime}s`);
-    console.log('==================================================');
-
-    return output;
+      return output;
+    } finally {
+      // Cleanup per-request artifacts (R16): frames matching this request's
+      // prefix and the extracted audio. Chat answers from the metadata JSON
+      // (vector_embeddings/<videoName>.json) and the Vertex index, so frames
+      // and audio on disk are write-only after processing — mirroring the v1
+      // pipeline cleanup (B22).
+      try {
+        const leftoverFrames = (await fs.readdir(this.framesDir))
+          .filter(f => f.startsWith(videoName) && f.endsWith('.jpg'));
+        await Promise.all(
+          leftoverFrames.map(f => fs.unlink(path.join(this.framesDir, f)).catch(() => {}))
+        );
+      } catch (e) {}
+      try {
+        await fs.unlink(audioPath);
+      } catch (e) {}
+    }
   }
 }
 

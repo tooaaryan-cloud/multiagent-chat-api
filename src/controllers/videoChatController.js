@@ -1,6 +1,10 @@
 const videoChatService = require('../services/videoChatService');
 const customModelVideoChatService = require('../services/CustomModelVideoChatService');
 const gcsService = require('../services/ingestion/gcsService');
+const fs = require('fs/promises');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
 
 const chat = async (req, res) => {
   try {
@@ -23,7 +27,7 @@ const chat = async (req, res) => {
 
     console.log(`[VideoChatController] Received standard chat request. Text: ${text || 'None'}, Image: ${imageInfo ? 'Yes' : 'No'}`);
     
-    const result = await videoChatService.chat(text, imageInfo);
+    const result = await videoChatService.chat(text, imageInfo, req.user.id);
 
     if (result.stream) {
       // Set headers for chunked streaming
@@ -61,37 +65,49 @@ const chat = async (req, res) => {
     }
   } catch (error) {
     console.error('[VideoChatController] Error in standard chat:', error);
-    res.status(500).json({ error: 'Failed to process video chat request.', details: error.message });
+    const status = error.statusCode || 500;
+    // B24: never leak internal error details on 5xx
+    res.status(status).json({ error: 'Failed to process video chat request.', ...(status < 500 && { details: error.message }) });
   }
 };
 
 const customChat = async (req, res) => {
+  let tempImagePath = null;
   try {
     const text = req.body?.text;
-    let imageInfo = null;
 
     if (req.file) {
       console.log(`[VideoChatController] Uploading custom model query image to GCS: ${req.file.originalname}`);
-      const gcsResult = await gcsService.uploadFile(req.file);
-      imageInfo = {
-        ...req.file,
-        gcsUrl: gcsResult.url,
-        gcsFileName: gcsResult.fileName
-      };
+      await gcsService.uploadFile(req.file);
+
+      // The custom chat service reads the image from disk, so persist the
+      // uploaded buffer to a temp file and clean it up afterwards.
+      const ext = path.extname(req.file.originalname) || '.jpg';
+      tempImagePath = path.join(os.tmpdir(), `chat_${crypto.randomUUID()}${ext}`); // B30: Date.now() collides under concurrency
+      await fs.writeFile(tempImagePath, req.file.buffer);
     }
 
-    if (!text && !imageInfo) {
+    if (!text && !tempImagePath) {
       return res.status(400).json({ error: 'Please provide either a question or an image.' });
     }
 
-    console.log(`[VideoChatController] Received custom model chat request. Text: ${text || 'None'}, Image: ${imageInfo ? 'Yes' : 'No'}`);
-    
-    const result = await customModelVideoChatService.chat(text, imageInfo);
+    console.log(`[VideoChatController] Received custom model chat request. Text: ${text || 'None'}, Image: ${tempImagePath ? 'Yes' : 'No'}`);
+
+    // Optional: which processed video's metadata to answer from (B14).
+    // Validated against traversal in the service; falls back to the default file.
+    const metadataFile = req.body?.metadataFile || null;
+    const result = await customModelVideoChatService.chat(text, tempImagePath, metadataFile, req.user.id);
 
     res.status(200).json(result);
   } catch (error) {
     console.error('[VideoChatController] Error in custom chat:', error);
-    res.status(500).json({ error: 'Failed to process custom video chat request.', details: error.message });
+    const status = error.statusCode || 500;
+    // B24: never leak internal error details on 5xx
+    res.status(status).json({ error: 'Failed to process custom video chat request.', ...(status < 500 && { details: error.message }) });
+  } finally {
+    if (tempImagePath) {
+      await fs.unlink(tempImagePath).catch(() => {});
+    }
   }
 };
 

@@ -6,11 +6,15 @@ const Tesseract = require('tesseract.js');
 const { GoogleGenAI } = require('@google/genai');
 const axios = require('axios');
 const { GoogleAuth } = require('google-auth-library');
-const { GOOGLE_CLOUD_PROJECT, DB, GEMINI_MODEL, EMBEDDING_MODEL, GOOGLE_CLOUD_LOCATION, getVertexPredictUrl } = require('../config/constants');
+const { GOOGLE_CLOUD_PROJECT, DB, GEMINI_MODEL, EMBEDDING_MODEL, EMBEDDING_DIMENSIONS, GOOGLE_CLOUD_LOCATION, getVertexPredictUrl } = require('../config/constants');
 const vectorStoreService = require('./ingestion/vectorStoreService');
 const vertexVectorSearchService = require('./vertexVectorSearchService');
+const usageService = require('./usageService');
 
-const ai = new GoogleGenAI({ vertexai: { project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION } });
+const ai = new GoogleGenAI({ vertexai: true, project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION });
+
+// Same convention as the video services: never let a hung Vertex call hang the request
+const REQUEST_TIMEOUT = 30000;
 
 const auth = new GoogleAuth({
   scopes: 'https://www.googleapis.com/auth/cloud-platform',
@@ -65,9 +69,10 @@ async function getQueryEmbedding(text) {
       content: text
     }],
     parameters: {
-      outputDimensionality: 3072
+      outputDimensionality: EMBEDDING_DIMENSIONS
     }
   }, {
+    timeout: REQUEST_TIMEOUT,
     headers: {
       'Authorization': `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
@@ -77,8 +82,20 @@ async function getQueryEmbedding(text) {
   return response.data.predictions[0].embeddings.values;
 }
 
-// In-memory knowledge base, keyed by authSessionId
+// In-memory knowledge base, keyed by authSessionId, with idle-timeout eviction (B22)
+const SESSION_KB_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+// The whole KB is inlined into every prompt, so cap its total size
+const SESSION_KB_MAX_CHARS = 200_000;
 let sessionKnowledgeBases = {};
+
+function sweepKnowledgeBases() {
+  const now = Date.now();
+  for (const [id, entry] of Object.entries(sessionKnowledgeBases)) {
+    if (now - entry.updatedAt > SESSION_KB_TTL_MS) {
+      delete sessionKnowledgeBases[id];
+    }
+  }
+}
 
 /**
  * Normalizes all extracted data into a searchable knowledge base for a specific session.
@@ -124,10 +141,17 @@ async function processFile(file, sessionId) {
       content = `[Document: ${originalName}]\n${readText()}`;
     }
 
+    sweepKnowledgeBases();
     if (!sessionKnowledgeBases[sessionId]) {
-      sessionKnowledgeBases[sessionId] = [];
+      sessionKnowledgeBases[sessionId] = { content: [], updatedAt: Date.now() };
     }
-    sessionKnowledgeBases[sessionId].push(content);
+    const currentChars = sessionKnowledgeBases[sessionId].content.reduce((sum, c) => sum + c.length, 0);
+    if (currentChars + content.length > SESSION_KB_MAX_CHARS) {
+      // ragController's B33 path turns { success: false } into a 422
+      return { success: false, message: 'Session knowledge base is full (~200KB). Start a new session.' };
+    }
+    sessionKnowledgeBases[sessionId].content.push(content);
+    sessionKnowledgeBases[sessionId].updatedAt = Date.now();
     
     return { success: true };
   } catch (err) {
@@ -136,8 +160,11 @@ async function processFile(file, sessionId) {
   }
 }
 
-async function getRagResponse(message, history = [], sessionId, audioFile = null) {
-  const kb = sessionKnowledgeBases[sessionId] || [];
+async function getRagResponse(message, history = [], sessionId, audioFile = null, userId = null) {
+  sweepKnowledgeBases();
+  const entry = sessionKnowledgeBases[sessionId];
+  const kb = entry?.content || [];
+  if (entry) entry.updatedAt = Date.now(); // touch on read
   const sessionContext = kb.join('\n\n---\n\n');
   
   if (!sessionContext) throw new Error('The knowledge base is empty for this session.');
@@ -162,13 +189,14 @@ async function getRagResponse(message, history = [], sessionId, audioFile = null
 
   contents.push({ role: 'user', parts: userParts });
 
-  return await ai.models.generateContentStream({ 
+  const stream = await ai.models.generateContentStream({ 
     model: GEMINI_MODEL,
     contents 
   });
+  return userId ? usageService.wrapStream(stream, { userId, feature: 'rag_chat', model: GEMINI_MODEL }) : stream;
 }
 
-async function getCompanyRagResponse(message, history = [], tableName = null, audioFile = null) {
+async function getCompanyRagResponse(message, history = [], tableName = null, audioFile = null, userId = null) {
   // If an audio file is provided, transcribe it first to get the actual user query.
   if (audioFile) {
     const transcribedText = await transcribeAudio(audioFile);
@@ -200,6 +228,7 @@ async function getCompanyRagResponse(message, history = [], tableName = null, au
             contents: [{ role: 'user', parts: [{ text: rewritePrompt }] }]
         });
         const rewrittenText = rewriteResult.text;
+        usageService.logUsage({ userId, feature: 'company_chat', model: GEMINI_MODEL, usageMetadata: rewriteResult.usageMetadata });
         
         if (rewrittenText) {
             searchMessage = rewrittenText.trim();
@@ -244,13 +273,14 @@ GUIDELINES:
 
   contents.push({ role: 'user', parts: userParts });
 
-  return await ai.models.generateContentStream({ 
+  const stream = await ai.models.generateContentStream({ 
     model: GEMINI_MODEL,
     contents 
   });
+  return userId ? usageService.wrapStream(stream, { userId, feature: 'company_chat', model: GEMINI_MODEL }) : stream;
 }
 
-async function getCompanyRagResponseV2(message, history = [], tableName = null, audioFile = null) {
+async function getCompanyRagResponseV2(message, history = [], tableName = null, audioFile = null, userId = null) {
   // If an audio file is provided, transcribe it first to get the actual user query.
   if (audioFile) {
     const transcribedText = await transcribeAudio(audioFile);
@@ -278,6 +308,7 @@ async function getCompanyRagResponseV2(message, history = [], tableName = null, 
             contents: [{ role: 'user', parts: [{ text: rewritePrompt }] }]
         });
         const rewrittenText = rewriteResult.text;
+        usageService.logUsage({ userId, feature: 'company_chat', model: GEMINI_MODEL, usageMetadata: rewriteResult.usageMetadata });
         if (rewrittenText) searchMessage = rewrittenText.trim();
     } catch (err) {
         console.warn("[RAG V2] Query rewrite failed:", err.message);
@@ -317,10 +348,11 @@ GUIDELINES:
 
   contents.push({ role: 'user', parts: userParts });
 
-  return await ai.models.generateContentStream({ 
+  const stream = await ai.models.generateContentStream({ 
     model: GEMINI_MODEL,
     contents 
   });
+  return userId ? usageService.wrapStream(stream, { userId, feature: 'company_chat', model: GEMINI_MODEL }) : stream;
 }
 
 function clearKnowledgeBase(sessionId) {

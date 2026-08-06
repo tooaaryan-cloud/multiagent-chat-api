@@ -1,5 +1,5 @@
-// Explicitly set Vertex AI configuration to avoid environment-level overrides
-process.env.GOOGLE_CLOUD_LOCATION = process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
+// Must be set before @google/adk loads so it talks to Vertex AI.
+// GOOGLE_CLOUD_LOCATION itself is defaulted once in config/constants.js.
 process.env.GOOGLE_GENAI_USE_VERTEXAI = 'true';
 
 const { 
@@ -12,9 +12,47 @@ const {
   PluginManager
 } = require('@google/adk');
 const { z } = require('zod');
+const dns = require('dns').promises;
 const { sendWeatherMail } = require('./mailService');
+const usageService = require('./usageService');
 
 console.log("--- Loading Advanced Weather Agent Core (Converted from Python) ---");
+
+// --- SSRF protection for UrlContextTool (B19) ---
+function isPrivateIp(ip) {
+  let addr = ip.toLowerCase();
+  // Unwrap IPv4-mapped IPv6 (::ffff:1.2.3.4)
+  if (addr.startsWith('::ffff:')) addr = addr.slice(7);
+
+  if (addr.includes(':')) {
+    return addr === '::1' || addr.startsWith('fc') || addr.startsWith('fd') || addr.startsWith('fe80');
+  }
+
+  const parts = addr.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(p => Number.isNaN(p))) return true; // unexpected → block
+  const [a, b] = parts;
+  return a === 0 || a === 10 || a === 127
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 169 && b === 254); // link-local, incl. cloud metadata 169.254.169.254
+}
+
+async function assertPublicUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Only http/https URLs are allowed');
+  }
+  const { address } = await dns.lookup(parsed.hostname);
+  if (isPrivateIp(address)) {
+    throw new Error('URL resolves to a private or reserved address');
+  }
+  return parsed.toString();
+}
 
 // 1. Google Search Agent
 const googleSearchAgent = new LlmAgent({
@@ -35,7 +73,12 @@ const urlContextTool = new FunctionTool({
   execute: async ({ url }) => {
     try {
       console.log(`[Tool] Fetching content from: ${url}`);
-      const response = await fetch(url);
+      const safeUrl = await assertPublicUrl(url);
+      // redirect: 'manual' so a redirect can't bounce us to an internal host
+      const response = await fetch(safeUrl, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10000)
+      });
       const text = await response.text();
       return text.substring(0, 5000); // Limit context size
     } catch (error) {
@@ -86,11 +129,19 @@ Once you have generated the report, ASK the user if they want this report sent t
 /**
  * Simplified runner that processes only the current input
  */
-const runWeatherQuest = async (input, history = [], audioFile = null) => {
+const runWeatherQuest = async (input, history = [], audioFile = null, userId = null) => {
   try {
     console.log(`[Service] Processing Input: "${input}"`);
-    
-    process.env.GOOGLE_CLOUD_LOCATION = process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
+
+    // B23: a fresh ADK session is created per request, so carry the prior
+    // conversation as a transcript prefix — otherwise there is no multi-turn memory.
+    let effectiveInput = input;
+    if (history.length > 0) {
+      const transcript = history
+        .map(h => `${h.role === 'user' ? 'User' : 'Agent'}: ${h.content}`)
+        .join('\n');
+      effectiveInput = `Conversation so far:\n${transcript}\n\nUser: ${input}`;
+    }
 
     const session = createSession({
       appName: 'weather-quest',
@@ -100,10 +151,10 @@ const runWeatherQuest = async (input, history = [], audioFile = null) => {
     const pluginManager = new PluginManager();
 
     // In ADK, input can be an array of parts for multimodal
-    let contextInput = input;
+    let contextInput = effectiveInput;
     if (audioFile) {
         contextInput = [
-            { text: input },
+            { text: effectiveInput },
             {
                 inlineData: {
                     mimeType: audioFile.mimetype,
@@ -120,11 +171,23 @@ const runWeatherQuest = async (input, history = [], audioFile = null) => {
     });
 
     let finalContent = "";
+    // Usage metadata arrives on model events — sum across the whole run.
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalTokens = 0;
     
     for await (const event of weatherAgent.runAsync(context)) {
+      if (event.usageMetadata) {
+        promptTokens += event.usageMetadata.promptTokenCount || 0;
+        completionTokens += event.usageMetadata.candidatesTokenCount || 0;
+        totalTokens += event.usageMetadata.totalTokenCount || 0;
+      }
       if (event.content) {
         if (typeof event.content === 'object' && event.content.parts) {
-           finalContent = event.content.parts[0].text;
+           // Only overwrite when this event actually carries text — a trailing
+           // event without a text part must not wipe a good answer (or throw).
+           const text = event.content.parts?.[0]?.text;
+           if (text) finalContent = text;
         } else if (typeof event.content === 'string') {
            finalContent = event.content;
         } else {
@@ -137,6 +200,17 @@ const runWeatherQuest = async (input, history = [], audioFile = null) => {
         throw new Error(`Oracle Error: ${event.errorMessage}`);
       }
     }
+
+    usageService.logUsage({
+      userId,
+      feature: 'weather_v1',
+      model: 'gemini-2.5-flash',
+      usageMetadata: {
+        promptTokenCount: promptTokens,
+        candidatesTokenCount: completionTokens,
+        totalTokenCount: totalTokens
+      }
+    });
 
     return finalContent || "The Oracle is silent. Try asking about a specific city.";
   } catch (error) {

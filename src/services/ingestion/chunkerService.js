@@ -1,15 +1,16 @@
 const { GoogleGenAI } = require('@google/genai');
 const { GOOGLE_CLOUD_PROJECT, GEMINI_MODEL, GOOGLE_CLOUD_LOCATION } = require('../../config/constants');
+const usageService = require('../usageService');
 
 class ChunkerService {
   constructor() {
-    this.ai = new GoogleGenAI({ vertexai: { project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION } });
+    this.ai = new GoogleGenAI({ vertexai: true, project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION });
   }
 
   /**
    * Splits document content into semantic chunks using Gemini.
    */
-  async generateChunks(document) {
+  async generateChunks(document, userId = null) {
     const prompt = `
         Split the following document into semantically coherent chunks (~500-1000 chars).
         RULES: 
@@ -35,6 +36,7 @@ class ChunkerService {
       });
 
       const responseText = result.text;
+      usageService.logUsage({ userId, feature: 'ingest', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
       const parsed = JSON.parse(responseText);
       
       return parsed.chunks || [];

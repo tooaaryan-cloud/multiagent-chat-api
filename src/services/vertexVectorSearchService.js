@@ -1,6 +1,9 @@
 const axios = require('axios');
 const { GoogleAuth } = require('google-auth-library');
-const { VECTOR_SEARCH } = require('../config/constants');
+const { VECTOR_SEARCH, GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION } = require('../config/constants');
+
+// Same convention as the video services: never let a hung Vertex call hang the request
+const REQUEST_TIMEOUT = 30000;
 
 class VertexVectorSearchService {
   constructor() {
@@ -18,6 +21,34 @@ class VertexVectorSearchService {
       console.error('[VertexSearch] Error getting access token:', error);
       throw new Error('Failed to obtain access token for Vertex AI Vector Search');
     }
+  }
+
+  /**
+   * Upserts datapoints into the Vertex AI Vector Search index (B14).
+   * Requires the INDEX_ID env var (the index resource, not the deployed index).
+   * Skips with a warning when unconfigured so ingestion still succeeds.
+   */
+  async upsertDatapoints(datapoints) {
+    if (!VECTOR_SEARCH.indexId) {
+      console.warn('[VertexSearch] INDEX_ID not configured — skipping upsert of', datapoints.length, 'datapoints');
+      return { upserted: false, reason: 'INDEX_ID not configured' };
+    }
+    if (!datapoints.length) return { upserted: true, count: 0 };
+
+    const accessToken = await this.getAccessToken();
+    const location = GOOGLE_CLOUD_LOCATION || 'us-central1';
+    const url = `https://${location}-aiplatform.googleapis.com/v1/projects/${GOOGLE_CLOUD_PROJECT}/locations/${location}/indexes/${VECTOR_SEARCH.indexId}:upsertDatapoints`;
+
+    const response = await axios.post(url, { datapoints }, {
+      timeout: REQUEST_TIMEOUT,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      }
+    });
+
+    console.log(`[VertexSearch] Upserted ${datapoints.length} datapoints`);
+    return { upserted: true, count: datapoints.length, data: response.data };
   }
 
   async findNeighbors(featureVector, neighborCount = 5
@@ -48,6 +79,7 @@ class VertexVectorSearchService {
 
     try {
       const response = await axios.post(url, requestBody, {
+        timeout: REQUEST_TIMEOUT,
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json'

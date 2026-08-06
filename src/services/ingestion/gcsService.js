@@ -40,6 +40,15 @@ class GCSService {
   }
 
   /**
+   * Deletes a single file from GCS (used for best-effort rollback).
+   */
+  async deleteFile(fileName) {
+    const bucket = this.storage.bucket(this.bucketName);
+    await bucket.file(fileName).delete();
+    console.log(`[GCS] File deleted: ${fileName}`);
+  }
+
+  /**
    * Downloads a file from GCS as a buffer.
    */
   async downloadFile(fileName) {

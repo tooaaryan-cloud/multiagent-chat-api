@@ -22,7 +22,7 @@ const REQUEST_TIMEOUT = 30000;
 /* ---------------------------------------------------
    Vertex AI Setup
 --------------------------------------------------- */
-const ai = new GoogleGenAI({ vertexai: { project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION } });
+const ai = new GoogleGenAI({ vertexai: true, project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION });
 
 const auth = new GoogleAuth({
   scopes: 'https://www.googleapis.com/auth/cloud-platform',
@@ -121,6 +121,7 @@ async function getMultimodalEmbedding({ text = null, imagePath = null, imageBuff
 }
 
 const videoVectorStoreService = require('./videoVectorStoreService');
+const usageService = require('./usageService');
 
 /* ---------------------------------------------------
    Video Processing Service
@@ -148,7 +149,7 @@ class VideoProcessingService {
     }
   }
 
-  async processVideo(file, videoId) {
+  async processVideo(file, videoId, userId = null) {
     await this.init();
 
     const start = Date.now();
@@ -199,22 +200,32 @@ class VideoProcessingService {
       /* Step 2 */
       console.log('[STEP 2/5] Extracting audio...');
 
-      await runCommand('ffmpeg', [
-        '-i',
-        localTempPath,
-        '-q:a',
-        '0',
-        '-map',
-        'a?',
-        audioPath,
-      ]);
+      let hasAudio = true;
+      try {
+        await runCommand('ffmpeg', [
+          '-i',
+          localTempPath,
+          '-q:a',
+          '0',
+          '-map',
+          'a?',
+          audioPath,
+        ]);
 
-      console.log('[DONE] Audio extraction completed.');
+        console.log('[DONE] Audio extraction completed.');
+      } catch (error) {
+        // Audio extraction failed (maybe no audio track). Continue without it,
+        // mirroring the V2 pipeline.
+        hasAudio = false;
+        console.warn('[WARN] No audio track found; continuing without audio.');
+      }
 
       /* Step 3 */
       console.log('[STEP 3/5] Transcribing audio...');
 
-      const transcript = await this.transcribeAudio(audioPath);
+      const transcript = hasAudio
+        ? await this.transcribeAudio(audioPath, userId)
+        : 'No audio track found.';
 
       console.log(
         `[DONE] Audio transcription completed. Characters: ${transcript.length}`
@@ -252,7 +263,8 @@ class VideoProcessingService {
               framePath,
               file,
               timestamp,
-              videoId
+              videoId,
+              userId
             );
 
             frames.push(result);
@@ -273,21 +285,12 @@ class VideoProcessingService {
         frames,
       };
 
-      console.log('[STEP 5/5] Saving to Database...');
-      try {
-        await videoVectorStoreService.saveVideoMetadata(output);
-        await videoVectorStoreService.saveFrameEmbeddings(videoId, frames);
-        console.log('[DONE] Data saved to PostgreSQL.');
-      } catch (err) {
-        console.error('[ERROR] Failed to save to database:', err.message);
-      }
-
       const outputPath = path.join(
         this.outputDir,
         `${videoName}.json`
       );
 
-      console.log('[STEP 5/5 (Cont)] Writing JSON backup...');
+      console.log('[STEP 5/5] Writing JSON backup...');
 
       await fs.writeFile(
         outputPath,
@@ -295,6 +298,19 @@ class VideoProcessingService {
       );
 
       console.log('[DONE] Output saved successfully.');
+
+      console.log('[STEP 5/5 (Cont)] Saving to Database...');
+      try {
+        await videoVectorStoreService.saveVideoMetadata(output);
+        await videoVectorStoreService.saveFrameEmbeddings(videoId, frames);
+        console.log('[DONE] Data saved to PostgreSQL.');
+      } catch (err) {
+        // R3: a failed DB save means the video is unsearchable — do not report
+        // success. Rethrow so the controller returns 5xx; the JSON backup above
+        // preserves the extracted data for manual recovery.
+        console.error('[ERROR] Failed to save to database:', err.message);
+        throw err;
+      }
       console.log('================================================');
       console.log(`[COMPLETE] ${videoId}`);
       console.log(`[OUTPUT] ${outputPath}`);
@@ -308,19 +324,30 @@ class VideoProcessingService {
 
       return output;
     } finally {
-      // Cleanup temp local video file
+      // Cleanup temp artifacts: local video copy, extracted frames, and audio (B22).
+      // Frames/audio are write-only after processing — chat reads from the DB.
       try {
         await fs.unlink(localTempPath);
+      } catch (e) {}
+      try {
+        const leftoverFrames = (await fs.readdir(this.framesDir))
+          .filter(f => f.startsWith(videoName) && f.endsWith('.jpg'));
+        await Promise.all(
+          leftoverFrames.map(f => fs.unlink(path.join(this.framesDir, f)).catch(() => {}))
+        );
+      } catch (e) {}
+      try {
+        await fs.unlink(audioPath);
       } catch (e) {}
     }
   }
 
-  async processFrame(framePath, frameFile, timestamp, videoId) {
+  async processFrame(framePath, frameFile, timestamp, videoId, userId = null) {
     try {
       const { data } = await this.worker.recognize(framePath);
 
       const ocrText = this.cleanText(data.text);
-      const caption = await this.generateCaption(framePath);
+      const caption = await this.generateCaption(framePath, userId);
 
       const [visual, textual] = await Promise.all([
         retry(() =>
@@ -368,7 +395,7 @@ class VideoProcessingService {
       .trim();
   }
 
-  async transcribeAudio(audioPath) {
+  async transcribeAudio(audioPath, userId = null) {
     try {
       const buffer = await fs.readFile(audioPath);
 
@@ -387,13 +414,14 @@ class VideoProcessingService {
         })
       );
 
+      usageService.logUsage({ userId, feature: 'video_process', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
       return result.text || 'No transcript available.';
     } catch (error) {
       return 'No transcript available.';
     }
   }
 
-  async generateCaption(framePath) {
+  async generateCaption(framePath, userId = null) {
     const buffer = await fs.readFile(framePath);
 
     const result = await retry(() =>
@@ -411,6 +439,7 @@ class VideoProcessingService {
       })
     );
 
+    usageService.logUsage({ userId, feature: 'video_process', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
     return (
       result.text ||
       'No caption available.'

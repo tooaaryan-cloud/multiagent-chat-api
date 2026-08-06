@@ -2,21 +2,22 @@ const { GoogleGenAI } = require('@google/genai');
 const csv = require('csvtojson');
 const XLSX = require('xlsx');
 const { GOOGLE_CLOUD_PROJECT, GEMINI_MODEL, GOOGLE_CLOUD_LOCATION } = require('../../config/constants');
+const usageService = require('../usageService');
 
 class ExtractorService {
   constructor() {
-    this.ai = new GoogleGenAI({ vertexai: { project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION } });
+    this.ai = new GoogleGenAI({ vertexai: true, project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION });
   }
 
   /**
    * Processes a list of files as a single logical document.
    */
-  async extractDocument(files, department, documentName) {
+  async extractDocument(files, department, documentName, userId = null) {
     let fullTextParts = [];
 
     for (const file of files) {
       console.log(`[Extractor] Processing: ${file.originalname} (${file.mimetype})`);
-      const content = await this.extractFileContent(file);
+      const content = await this.extractFileContent(file, userId);
       fullTextParts.push(content);
     }
 
@@ -27,7 +28,7 @@ class ExtractorService {
     };
   }
 
-  async extractFileContent(file) {
+  async extractFileContent(file, userId = null) {
     const mime = file.mimetype;
     const buffer = file.buffer;
 
@@ -51,6 +52,7 @@ class ExtractorService {
       });
 
       const responseText = result.text;
+      usageService.logUsage({ userId, feature: 'ingest', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
       const parsed = JSON.parse(responseText);
       
       let text = parsed.text_content || "";

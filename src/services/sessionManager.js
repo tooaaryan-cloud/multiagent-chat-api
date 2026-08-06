@@ -9,7 +9,7 @@ const pool = new Pool({
   password: DB.password,
   database: DB.database,
   port: DB.port,
-  ssl: { rejectUnauthorized: false }
+  ssl: DB.ssl
 });
 
 const schema = DB.schema.toLowerCase();
@@ -36,8 +36,6 @@ class SessionManager {
     
     if (!expiry) expiry = '15m';
 
-    console.log('[SessionManager] Final Expiry Value:', expiry, `(Type: ${typeof expiry})`);
-    
     return jwt.sign(payload, JWT_SECRET, { expiresIn: expiry });
   }
 
@@ -77,25 +75,59 @@ class SessionManager {
   }
 
   async refreshAuthSession(oldRefreshToken) {
-    const session = await this.getSessionByRefreshToken(oldRefreshToken);
-    if (!session) throw new Error('Invalid or expired refresh token');
+    const oldHash = this.hashToken(oldRefreshToken);
+    const client = await this.pool.connect();
 
-    const newRefreshToken = this.generateRefreshToken();
-    const newHash = this.hashToken(newRefreshToken);
-    
-    // Rotate token and extend expiry
-    const newExpiresAt = new Date();
-    newExpiresAt.setMinutes(newExpiresAt.getMinutes() + (REFRESH_TOKEN_EXPIRY_MINUTES || 30));
+    try {
+      await client.query('BEGIN');
 
-    await this.pool.query(
-      `UPDATE ${schema}.auth_sessions SET refresh_token_hash = $1, expires_at = $2, last_active_at = NOW() WHERE id = $3`,
-      [newHash, newExpiresAt, session.id]
+      // Lock the row so concurrent refreshes serialize (B15): the loser then
+      // finds its (old) hash no longer matches and gets a clean 401 instead of
+      // silently overwriting the winner's rotation.
+      const result = await client.query(
+        `SELECT s.*, u.name, u.role, u.allowed_agents
+         FROM ${schema}.auth_sessions s
+         JOIN ${schema}.user_details u ON s.user_id = u.id
+         WHERE s.refresh_token_hash = $1 AND s.status = 'active' AND s.expires_at > NOW()
+         FOR UPDATE OF s`,
+        [oldHash]
+      );
+      const session = result.rows[0];
+      if (!session) throw new Error('Invalid or expired refresh token');
+
+      const newRefreshToken = this.generateRefreshToken();
+      const newHash = this.hashToken(newRefreshToken);
+
+      // Rotate token and extend expiry
+      const newExpiresAt = new Date();
+      newExpiresAt.setMinutes(newExpiresAt.getMinutes() + (REFRESH_TOKEN_EXPIRY_MINUTES || 30));
+
+      await client.query(
+        `UPDATE ${schema}.auth_sessions SET refresh_token_hash = $1, expires_at = $2, last_active_at = NOW() WHERE id = $3`,
+        [newHash, newExpiresAt, session.id]
+      );
+
+      await client.query('COMMIT');
+
+      return {
+        session,
+        newRefreshToken
+      };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // B13: access tokens are stateless JWTs, so revocation must be checked here.
+  async isSessionActive(sessionId) {
+    const result = await this.pool.query(
+      `SELECT 1 FROM ${schema}.auth_sessions WHERE id = $1 AND status = 'active' AND expires_at > NOW()`,
+      [sessionId]
     );
-
-    return {
-      session,
-      newRefreshToken
-    };
+    return result.rowCount > 0;
   }
 
   async revokeSession(sessionId) {
@@ -106,6 +138,14 @@ class SessionManager {
     
     // Trigger internal cleanup
     await this.cleanupAuthSession(sessionId);
+  }
+
+  // Revokes every active session for a user (disable / PIN reset flows).
+  async revokeUserSessions(userId) {
+    await this.pool.query(
+      `UPDATE ${schema}.auth_sessions SET status = 'logged_out' WHERE user_id = $1 AND status = 'active'`,
+      [userId]
+    );
   }
 
   // Feature Sessions (Child Sessions)

@@ -11,7 +11,7 @@ const handleChatV2 = async (req, res) => {
   res.setHeader('Transfer-Encoding', 'chunked');
 
   try {
-    const result = await getWeatherResponseV2(message);
+    const result = await getWeatherResponseV2(message, req.user.id);
 
     for await (const chunk of result) {
       const text = chunk.text;

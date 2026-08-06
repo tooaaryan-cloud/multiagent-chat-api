@@ -15,6 +15,11 @@ const handleUpload = async (req, res) => {
         gcsUrl: result.url
     }, req.authSessionId);
 
+    // B33: processFile reports failures via { success: false } — don't answer 200
+    if (!processResult.success) {
+      return res.status(422).json({ error: 'Failed to process file', details: processResult.message });
+    }
+
     // Register Knowledge Oracle feature session if authenticated
     if (req.authSessionId) {
       await sessionManager.startFeatureSession(
@@ -43,6 +48,8 @@ const handleRagChat = async (req, res) => {
       history = [];
     }
   }
+  // A JSON string literal ("foo") parses fine but then crashes on .map
+  if (!Array.isArray(history)) history = [];
 
   // If there's an audio file but no message, set a default message.
   const audioFile = req.file;
@@ -59,7 +66,7 @@ const handleRagChat = async (req, res) => {
   res.setHeader('Transfer-Encoding', 'chunked');
 
   try {
-    const result = await getRagResponse(message, history || [], req.authSessionId, audioFile);
+    const result = await getRagResponse(message, history || [], req.authSessionId, audioFile, req.user.id);
     for await (const chunk of result) {
       const text = chunk.text;
       if (text) res.write(text);
@@ -68,9 +75,9 @@ const handleRagChat = async (req, res) => {
   } catch (err) {
     console.error('Rag Chat Error:', err);
     if (!res.headersSent) {
-      res.status(500).send(err.message || 'Error generating response');
+      res.status(500).send('Error generating response');
     } else {
-      res.write('\n[Error: ' + err.message + ']');
+      res.write('\n[Error: failed to generate a response]');
       res.end();
     }
   }
@@ -88,6 +95,8 @@ const handleCompanyChat = async (req, res) => {
       history = [];
     }
   }
+  // A JSON string literal ("foo") parses fine but then crashes on .map
+  if (!Array.isArray(history)) history = [];
 
   const audioFile = req.file;
   if (!message && !audioFile) {
@@ -102,7 +111,7 @@ const handleCompanyChat = async (req, res) => {
   res.setHeader('Transfer-Encoding', 'chunked');
 
   try {
-    const result = await getCompanyRagResponse(message, history || [], tableName, audioFile);
+    const result = await getCompanyRagResponse(message, history || [], tableName, audioFile, req.user.id);
     for await (const chunk of result) {
       const text = chunk.text;
       if (text) res.write(text);
@@ -111,9 +120,9 @@ const handleCompanyChat = async (req, res) => {
   } catch (err) {
     console.error('Company Rag Chat Error:', err);
     if (!res.headersSent) {
-      res.status(500).send(err.message || 'Error generating response');
+      res.status(500).send('Error generating response');
     } else {
-      res.write('\n[Error: ' + err.message + ']');
+      res.write('\n[Error: failed to generate a response]');
       res.end();
     }
   }
@@ -131,6 +140,8 @@ const handleCompanyChatV2 = async (req, res) => {
       history = [];
     }
   }
+  // A JSON string literal ("foo") parses fine but then crashes on .map
+  if (!Array.isArray(history)) history = [];
 
   const audioFile = req.file;
   if (!message && !audioFile) {
@@ -145,7 +156,7 @@ const handleCompanyChatV2 = async (req, res) => {
   res.setHeader('Transfer-Encoding', 'chunked');
 
   try {
-    const result = await getCompanyRagResponseV2(message, history || [], tableName, audioFile);
+    const result = await getCompanyRagResponseV2(message, history || [], tableName, audioFile, req.user.id);
     for await (const chunk of result) {
       const text = chunk.text;
       if (text) res.write(text);
@@ -154,9 +165,9 @@ const handleCompanyChatV2 = async (req, res) => {
   } catch (err) {
     console.error('Company Rag Chat V2 Error:', err);
     if (!res.headersSent) {
-      res.status(500).send(err.message || 'Error generating response');
+      res.status(500).send('Error generating response');
     } else {
-      res.write('\n[Error: ' + err.message + ']');
+      res.write('\n[Error: failed to generate a response]');
       res.end();
     }
   }

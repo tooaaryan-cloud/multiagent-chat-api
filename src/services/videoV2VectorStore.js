@@ -9,12 +9,25 @@ class VideoV2VectorStore {
       password: DB.password,
       database: DB.database,
       port: DB.port,
-      ssl: { rejectUnauthorized: false }
+      ssl: DB.ssl
     });
     this.schema = (DB.schema || 'public').toLowerCase();
+    this.initPromise = null;
   }
 
   async initTables() {
+    // R17: the DDL only needs to run once per process — reuse the in-flight
+    // promise so every session create doesn't re-execute the ALTERs.
+    if (!this.initPromise) {
+      this.initPromise = this.runInitTables().catch((error) => {
+        this.initPromise = null; // allow a retry on the next call after failure
+        throw error;
+      });
+    }
+    return this.initPromise;
+  }
+
+  async runInitTables() {
     const client = await this.pool.connect();
     try {
       await client.query(`
@@ -34,7 +47,8 @@ class VideoV2VectorStore {
       await client.query(`
         ALTER TABLE "${this.schema}".video_v2_sessions
         ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
-        ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+        ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS user_id INT;
       `);
 
       // Ensure types are TIMESTAMPTZ for existing columns
@@ -67,14 +81,14 @@ class VideoV2VectorStore {
     }
   }
 
-  async createSession(sessionId, expiresAt) {
+  async createSession(sessionId, expiresAt, userId = null) {
     await this.initTables();
     const query = `
-      INSERT INTO "${this.schema}".video_v2_sessions (session_id, status, expires_at)
-      VALUES ($1, $2, $3)
+      INSERT INTO "${this.schema}".video_v2_sessions (session_id, status, expires_at, user_id)
+      VALUES ($1, $2, $3, $4)
       RETURNING *
     `;
-    const res = await this.pool.query(query, [sessionId, 'created', expiresAt]);
+    const res = await this.pool.query(query, [sessionId, 'created', expiresAt, userId]);
     return res.rows[0];
   }
 
@@ -163,7 +177,7 @@ class VideoV2VectorStore {
                  (1 - (textual_embedding <=> $2)) as textual_sim
           FROM "${this.schema}".video_v2_embeddings
           WHERE session_id = $3 AND visual_embedding IS NOT NULL AND textual_embedding IS NOT NULL
-          ORDER BY (visual_sim * 0.5 + textual_sim * 0.5) DESC
+          ORDER BY ((1 - (visual_embedding <=> $1)) * 0.5 + (1 - (textual_embedding <=> $2)) * 0.5) DESC
           LIMIT $4
         `;
         params = [`[${visualVector.join(',')}]`, `[${textualVector.join(',')}]`, sessionId, limit];
@@ -210,7 +224,8 @@ class VideoV2VectorStore {
   }
 
   async deleteSession(sessionId) {
-    // First mark as deleted, then we might do actual row deletion or keep it for logs
+    // Hard DELETE — there is no soft-delete marker; frame embeddings are
+    // removed by the ON DELETE CASCADE on video_v2_embeddings.
     await this.pool.query(`DELETE FROM "${this.schema}".video_v2_sessions WHERE session_id = $1`, [sessionId]);
     return true;
   }

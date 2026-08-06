@@ -19,11 +19,12 @@ const {
 } = require('../config/constants');
 
 const videoV2VectorStore = require('./videoV2VectorStore');
+const usageService = require('./usageService');
 
 const CONCURRENCY = 3;
 const REQUEST_TIMEOUT = 30000;
 
-const ai = new GoogleGenAI({ vertexai: { project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION } });
+const ai = new GoogleGenAI({ vertexai: true, project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION });
 
 const auth = new GoogleAuth({
   scopes: 'https://www.googleapis.com/auth/cloud-platform',
@@ -108,8 +109,8 @@ class VideoV2Service {
     this.limit = pLimit(CONCURRENCY);
     this.worker = null;
     
-    // Auto cleanup worker
-    setInterval(() => this.cleanupExpiredSessions(), 5 * 60 * 1000);
+    // Auto cleanup worker — unref'd so it never keeps the process alive (B31)
+    setInterval(() => this.cleanupExpiredSessions(), 5 * 60 * 1000).unref();
   }
 
   getSessionDir(sessionId) {
@@ -122,31 +123,44 @@ class VideoV2Service {
     }
   }
 
-  async checkSession(sessionId) {
+  async checkSession(sessionId, userId = null) {
     const session = await videoV2VectorStore.getSession(sessionId);
-    if (!session) throw new Error('Session not found');
+    if (!session) {
+      const err = new Error('Session not found');
+      err.statusCode = 404;
+      throw err;
+    }
     if (session.is_expired) {
       await this.deleteSession(sessionId);
-      throw new Error('Session expired');
+      const err = new Error('Session expired');
+      err.statusCode = 410;
+      throw err;
+    }
+    // Ownership check (B21). Sessions created before user_id existed (NULL)
+    // are legacy and short-lived (1h TTL + auto-cleanup), so they're allowed.
+    if (userId != null && session.user_id != null && session.user_id !== userId) {
+      const err = new Error('Forbidden: session belongs to another user');
+      err.statusCode = 403;
+      throw err;
     }
     return session;
   }
 
   // API 1: CREATE SESSION
-  async createSession() {
+  async createSession(userId = null) {
     const sessionId = crypto.randomUUID();
     const sessionDir = this.getSessionDir(sessionId);
     await fs.mkdir(path.join(sessionDir, 'frames'), { recursive: true });
     await fs.mkdir(path.join(sessionDir, 'audio'), { recursive: true });
     
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour from now
-    const session = await videoV2VectorStore.createSession(sessionId, expiresAt);
+    const session = await videoV2VectorStore.createSession(sessionId, expiresAt, userId);
     return { sessionId: session.session_id, expiresAt: session.expires_at };
   }
 
   // API 2: UPLOAD VIDEO
-  async uploadVideo(sessionId, file) {
-    await this.checkSession(sessionId);
+  async uploadVideo(sessionId, file, userId = null) {
+    await this.checkSession(sessionId, userId);
 
     const bucket = this.storage.bucket(this.bucketName);
     const gcsFileName = `uploaded-video/${sessionId}/${file.originalname}`;
@@ -168,8 +182,8 @@ class VideoV2Service {
   }
 
   // API 3: EXTRACT FRAMES
-  async extractFrames(sessionId) {
-    await this.checkSession(sessionId);
+  async extractFrames(sessionId, userId = null) {
+    await this.checkSession(sessionId, userId);
     const sessionDir = this.getSessionDir(sessionId);
     const localVideoPath = path.join(sessionDir, 'video.mp4');
     const framesDir = path.join(sessionDir, 'frames');
@@ -181,7 +195,9 @@ class VideoV2Service {
       await runCommand(ffmpeg, ['-i', localVideoPath, '-vf', 'fps=1', framePattern]);
     } catch (error) {
       console.error('[VideoV2Service] Frame extraction failed:', error);
-      throw new Error('Failed to extract frames.');
+      const err = new Error('Failed to extract frames.');
+      err.statusCode = 409; // typically an out-of-order call (no video uploaded yet)
+      throw err;
     }
 
     const files = await fs.readdir(framesDir);
@@ -194,8 +210,8 @@ class VideoV2Service {
   }
 
   // API 4: TRANSCRIBE VIDEO
-  async transcribeVideo(sessionId) {
-    await this.checkSession(sessionId);
+  async transcribeVideo(sessionId, userId = null) {
+    await this.checkSession(sessionId, userId);
     const sessionDir = this.getSessionDir(sessionId);
     const localVideoPath = path.join(sessionDir, 'video.mp4');
     const audioPath = path.join(sessionDir, 'audio', 'audio.mp3');
@@ -223,6 +239,7 @@ class VideoV2Service {
         })
       );
       transcript = result.text || 'No transcript available.';
+      usageService.logUsage({ userId, feature: 'video_v2_process', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
     } catch (error) {
       console.error('[VideoV2Service] Transcription failed:', error);
     }
@@ -232,8 +249,8 @@ class VideoV2Service {
   }
 
   // API 5: CREATE EMBEDDINGS
-  async createEmbeddings(sessionId) {
-    await this.checkSession(sessionId);
+  async createEmbeddings(sessionId, userId = null) {
+    await this.checkSession(sessionId, userId);
     await this.initWorker();
     const sessionDir = this.getSessionDir(sessionId);
     const framesDir = path.join(sessionDir, 'frames');
@@ -244,7 +261,9 @@ class VideoV2Service {
     try {
       files = (await fs.readdir(framesDir)).filter(f => f.endsWith('.jpg')).sort();
     } catch (e) {
-      throw new Error('Frames directory not found. Did you run extractFrames?');
+      const err = new Error('Frames directory not found. Did you run extractFrames?');
+      err.statusCode = 409; // out-of-order pipeline call
+      throw err;
     }
 
     const framesData = [];
@@ -269,6 +288,7 @@ class VideoV2Service {
               })
             );
             const caption = captionResult.text || 'No caption.';
+            usageService.logUsage({ userId, feature: 'video_v2_process', model: GEMINI_MODEL, usageMetadata: captionResult.usageMetadata });
 
             const [visual, textual] = await Promise.all([
               retry(() => getMultimodalEmbedding({ imagePath: framePath })),
@@ -300,20 +320,15 @@ class VideoV2Service {
   }
 
   // API 6: INIT VECTOR STORAGE
-  async initVectorStorage(sessionId) {
-    await this.checkSession(sessionId);
+  async initVectorStorage(sessionId, userId = null) {
+    await this.checkSession(sessionId, userId);
     await videoV2VectorStore.updateSession(sessionId, { status: 'ready' });
     return { initialized: true, namespace: sessionId };
   }
 
   // API 7: PROCESS STATUS
-  async getProcessStatus(sessionId) {
-    const session = await videoV2VectorStore.getSession(sessionId);
-    if (!session) throw new Error('Session not found');
-    if (session.is_expired) {
-      await this.deleteSession(sessionId);
-      throw new Error('Session expired');
-    }
+  async getProcessStatus(sessionId, userId = null) {
+    const session = await this.checkSession(sessionId, userId);
 
     const statusMap = {
       'created': 0,
@@ -336,8 +351,8 @@ class VideoV2Service {
   }
 
   // API 8: ASK QUESTION
-  async askQuestion(sessionId, message) {
-    const session = await this.checkSession(sessionId);
+  async askQuestion(sessionId, message, userId = null) {
+    const session = await this.checkSession(sessionId, userId);
 
     // 1. Embed question text
     const queryEmbeddingResponse = await retry(() => getMultimodalEmbedding({ text: message }));
@@ -374,6 +389,7 @@ Answer grounded in the context. Include timestamp references (e.g. at 5s) if pos
 
     const result = await retry(() => chatSession.sendMessage({ message }));
     const answer = result.text;
+    usageService.logUsage({ userId, feature: 'video_v2_chat', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
 
     return {
       answer,
@@ -383,8 +399,8 @@ Answer grounded in the context. Include timestamp references (e.g. at 5s) if pos
   }
 
   // API 10: ANALYZE IMAGE
-  async analyzeImage(sessionId, message, imageFile) {
-    const session = await this.checkSession(sessionId);
+  async analyzeImage(sessionId, message, imageFile, userId = null) {
+    const session = await this.checkSession(sessionId, userId);
 
     // 1. Generate multimodal embeddings for image and text
     const [visualEmbeddingRes, textualEmbeddingRes] = await Promise.all([
@@ -394,6 +410,13 @@ Answer grounded in the context. Include timestamp references (e.g. at 5s) if pos
 
     const visualEmbedding = visualEmbeddingRes.imageEmbedding;
     const textualEmbedding = textualEmbeddingRes?.textEmbedding || null;
+
+    // With no usable vectors the SQL build below would hit .join() on null
+    if (!visualEmbedding?.length && !textualEmbedding?.length) {
+      const err = new Error('Embedding service unavailable');
+      err.statusCode = 502;
+      throw err;
+    }
 
     // 2. Retrieve relevant frames visually and textually
     const relevantFrames = await videoV2VectorStore.searchSimilarFramesVisual(sessionId, visualEmbedding, textualEmbedding, 3);
@@ -424,8 +447,11 @@ Answer the user's question grounded ONLY in this context. Include the timestamps
       }
     });
 
-    const result = await retry(() => chatSession.sendMessage({ message: prompt }));
+    // The full context prompt is already the systemInstruction — send only the
+    // user's question, like askQuestion does (resending the prompt doubles it).
+    const result = await retry(() => chatSession.sendMessage({ message: message || 'Explain this image according to the video.' }));
     const answer = result.text;
+    usageService.logUsage({ userId, feature: 'video_v2_analyze', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
 
     return {
       answer,
@@ -439,7 +465,17 @@ Answer the user's question grounded ONLY in this context. Include the timestamps
   }
 
   // API 9: DELETE SESSION
-  async deleteSession(sessionId) {
+  async deleteSession(sessionId, userId = null) {
+    // Ownership check when called from the controller (internal cleanup calls omit userId)
+    if (userId != null) {
+      const session = await videoV2VectorStore.getSession(sessionId);
+      if (session && session.user_id != null && session.user_id !== userId) {
+        const err = new Error('Forbidden: session belongs to another user');
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+
     console.log(`[VideoV2Service] Starting full cleanup for session: ${sessionId}`);
     
     // 1. Clear Database Rows

@@ -1,8 +1,9 @@
 const { GoogleGenAI } = require('@google/genai');
 const { GOOGLE_CLOUD_PROJECT, GEMINI_MODEL, GOOGLE_CLOUD_LOCATION } = require('../config/constants');
+const usageService = require('../services/usageService');
 
 // Initialize Google Gen AI with Vertex AI capabilities
-const ai = new GoogleGenAI({ vertexai: { project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION } });
+const ai = new GoogleGenAI({ vertexai: true, project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION });
 
 const systemInstruction = `
 You are a Text-to-Speech (TTS) optimization assistant. Your task is to convert written text (which may contain markdown, special symbols, mathematical equations, tables, code blocks, or nested bullet points) into clear, natural, human-friendly, and highly conversational spoken English.
@@ -52,6 +53,7 @@ const handleGenerateSpeechText = async (req, res) => {
     });
 
     const speechText = response.text || text;
+    usageService.logUsage({ userId: req.user.id, feature: 'tts', model: GEMINI_MODEL, usageMetadata: response.usageMetadata });
     console.log("[TTS Controller] Successfully generated speech-friendly text.");
 
     res.status(200).json({
@@ -60,10 +62,12 @@ const handleGenerateSpeechText = async (req, res) => {
     });
   } catch (error) {
     console.error("ERROR in TTS Controller:", error.message);
-    res.status(500).json({
+    const status = error.statusCode || 500;
+    // B24: never leak internal error details on 5xx
+    res.status(status).json({
       status: 'error',
       message: 'Failed to generate speech-friendly text',
-      error: error.message
+      ...(status < 500 && { error: error.message })
     });
   }
 };
@@ -97,7 +101,9 @@ const handleTranscribeAudio = async (req, res) => {
     });
 
     const transcribedText = result.text || '';
-    console.log("[TTS Controller] Transcription result:", transcribedText.trim());
+    usageService.logUsage({ userId: req.user.id, feature: 'transcribe', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
+    // B31: log length only, not the user's transcribed speech
+    console.log(`[TTS Controller] Transcription received (${transcribedText.trim().length} chars)`);
 
     res.status(200).json({
       status: 'success',
@@ -105,10 +111,12 @@ const handleTranscribeAudio = async (req, res) => {
     });
   } catch (error) {
     console.error("ERROR in Audio Transcription:", error.message);
-    res.status(500).json({
+    const status = error.statusCode || 500;
+    // B24: never leak internal error details on 5xx
+    res.status(status).json({
       status: 'error',
       message: 'Failed to transcribe audio',
-      error: error.message
+      ...(status < 500 && { error: error.message })
     });
   }
 };

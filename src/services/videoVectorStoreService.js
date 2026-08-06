@@ -9,7 +9,7 @@ class VideoVectorStoreService {
       password: DB.password,
       database: DB.database,
       port: DB.port,
-      ssl: { rejectUnauthorized: false }
+      ssl: DB.ssl
     });
     this.schema = DB.schema.toLowerCase();
   }
@@ -33,10 +33,18 @@ class VideoVectorStoreService {
   }
 
   async saveFrameEmbeddings(videoId, frames) {
+    // R3: skip frames whose processing failed — a placeholder has no embeddings
+    // and would throw on .join(), rolling back every good frame in the video.
+    const validFrames = frames.filter(f => !f.error && f.visualEmbedding?.length && f.textualEmbedding?.length);
+    const skipped = frames.length - validFrames.length;
+    if (skipped > 0) {
+      console.warn(`[VideoVectorStore] Skipping ${skipped}/${frames.length} failed frames for ${videoId}`);
+    }
+
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      for (const frame of frames) {
+      for (const frame of validFrames) {
         const frameId = frame.id || `${videoId}_f${frame.timestamp}`;
         const query = `
           INSERT INTO "${this.schema}".video_embeddings 
@@ -78,7 +86,7 @@ class VideoVectorStoreService {
                  (1 - (visual_embedding <=> $1)) as visual_sim,
                  (1 - (textual_embedding <=> $2)) as textual_sim
           FROM "${this.schema}".video_embeddings
-          ORDER BY (visual_sim * 0.5 + textual_sim * 0.5) DESC
+          ORDER BY ((1 - (visual_embedding <=> $1)) * 0.5 + (1 - (textual_embedding <=> $2)) * 0.5) DESC
           LIMIT $3
         `;
         params = [`[${visualVector.join(',')}]`, `[${textualVector.join(',')}]`, limit];
@@ -115,28 +123,6 @@ class VideoVectorStoreService {
             score: parseFloat(finalScore.toFixed(4))
         };
     });
-  }
-
-  async findSimilarFrames(queryEmbedding, limit = 5) {
-    const query = `
-      SELECT video_id, frame_id, timestamp, frame_file, caption, ocr_text,
-             (1 - (textual_embedding <=> $1)) as similarity
-      FROM "${this.schema}".video_embeddings
-      ORDER BY similarity DESC
-      LIMIT $2
-    `;
-    const res = await this.pool.query(query, [`[${queryEmbedding.join(',')}]`, limit]);
-    return res.rows.map(row => ({
-        ...row,
-        score: parseFloat(Math.max(0, Math.min(1, row.similarity)).toFixed(4))
-    }));
-  }
-
-  async getVideoMetadata(videoId) {
-    const res = await this.pool.query(`
-      SELECT * FROM "${this.schema}".video_metadata WHERE video_id = $1
-    `, [videoId]);
-    return res.rows[0];
   }
 }
 

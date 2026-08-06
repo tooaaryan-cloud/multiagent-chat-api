@@ -15,35 +15,34 @@ const adminRoutes = require('./routes/adminRoutes');
 const ttsRoutes = require('./routes/ttsRoutes');
 const constants = require('./config/constants');
 const { connectRedis } = require('./config/redis');
+const { csrfProtection } = require('./middlewares/csrfProtection');
 const { config } = require('dotenv');
 
 const app = express();
 
 // Initialize Redis
-// connectRedis();
-
-
-// Keep process alive explicitly
-const keepAlive = setInterval(() => {}, 1000 * 60 * 60);
+// (connection is established in the app.listen callback below)
 
 // Middlewares
 app.use(cors({
   origin: function (origin, callback) {
     const allowedOrigins = constants.CORS_ORIGIN || [];
     if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-    } else {
-      // Also allow localhost unconditionally for local dev
-      if (origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')) {
-         callback(null, true);
-      } else {
-         callback(new Error('Not allowed by CORS'));
-      }
+      return callback(null, true);
     }
+    // Local-dev convenience: allow any localhost origin, but never in production
+    if (process.env.NODE_ENV !== 'production' &&
+        (origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1'))) {
+      return callback(null, true);
+    }
+    const err = new Error('Not allowed by CORS');
+    err.statusCode = 403;
+    callback(err);
   },
   credentials: true
 }));
 app.use(cookieParser());
+app.use(csrfProtection);
 app.use(express.json());
 // Detailed logging format
 app.use(morgan(':method :url :status :res[content-length] - :response-time ms'));
@@ -82,19 +81,28 @@ app.get('/', (req, res) => {
 app.use((err, req, res, next) => {
   console.error("EXPRESS ERROR:", err.message);
   
-  if (err.name === 'MulterError' && err.code === 'LIMIT_FILE_SIZE') {
-    return res.status(413).json({ status: 'error', message: 'File is too large. Maximum size is 10MB.' });
+  if (err.name === 'MulterError') {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ status: 'error', message: 'File is too large. Maximum size is 10MB.' });
+    }
+    // Other multer failures (too many files, unexpected field, ...) are client errors
+    return res.status(400).json({ status: 'error', message: err.message });
   }
 
   console.error(err.stack);
-  res.status(500).json({ status: 'error', message: 'Something broke!', error: err.message });
+  // B24: don't leak internals — client sees the message only for known 4xx errors
+  const status = err.statusCode || err.status || 500;
+  res.status(status).json({
+    status: 'error',
+    message: status < 500 ? err.message : 'Something broke!'
+  });
 });
 
 console.log(`Attempting to listen on port ${PORT}...`);
 
 const server = app.listen(PORT, async () => {
   const { redisClient } = require('./config/redis');
-  // Wait a small amount of time or just check status if connectRedis was called earlier
+  await connectRedis();
   const redisStatus = redisClient.isOpen ? 'CONNECTED ✅' : 'DISCONNECTED ❌';
   
   console.log(`

@@ -7,8 +7,9 @@ const FormData = require('form-data');
 const { GoogleGenAI } = require('@google/genai');
 const { GOOGLE_CLOUD_PROJECT, GEMINI_MODEL, AI_API_BASE, GOOGLE_CLOUD_LOCATION } = require('../config/constants');
 const vertexVectorSearchService = require('./vertexVectorSearchService');
+const usageService = require('./usageService');
 
-const ai = new GoogleGenAI({ vertexai: { project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION } });
+const ai = new GoogleGenAI({ vertexai: true, project: GOOGLE_CLOUD_PROJECT, location: GOOGLE_CLOUD_LOCATION });
 
 const REQUEST_TIMEOUT = 60000;
 
@@ -65,6 +66,11 @@ async function getQueryEmbedding({ text = '', imagePath = null }) {
   return await callTextEmbeddingAPI(text);
 }
 
+// Parsed metadata is large and re-read on every chat — cache it keyed by
+// file name + mtime so edits still invalidate. Bounded; oldest entry evicted.
+const METADATA_CACHE_MAX = 20;
+const metadataCache = new Map();
+
 class CustomModelVideoChatService {
   constructor() {
     this.metadataDir = path.join(__dirname, '../../vector_embeddings');
@@ -72,12 +78,27 @@ class CustomModelVideoChatService {
   }
 
   async getMetadata(fileName = this.defaultFile) {
+    // Metadata files live in a fixed dir; reject anything that isn't a plain
+    // *.json file name so a crafted name can't traverse the filesystem (B14).
+    if (!/^[\w.-]+\.json$/.test(fileName) || path.basename(fileName) !== fileName) {
+      throw new Error(`Invalid metadata file name: ${fileName}`);
+    }
     const filePath = path.join(this.metadataDir, fileName);
+    const { mtimeMs } = await fs.stat(filePath);
+    const cacheKey = `${fileName}:${mtimeMs}`;
+    const cached = metadataCache.get(cacheKey);
+    if (cached) return cached;
+
     const content = await fs.readFile(filePath, 'utf8');
-    return JSON.parse(content);
+    const parsed = JSON.parse(content);
+    if (metadataCache.size >= METADATA_CACHE_MAX) {
+      metadataCache.delete(metadataCache.keys().next().value); // evict oldest
+    }
+    metadataCache.set(cacheKey, parsed);
+    return parsed;
   }
 
-  async chat(queryText = '', imagePath = null) {
+  async chat(queryText = '', imagePath = null, metadataFile = null, userId = null) {
     const startedAt = Date.now();
 
     console.log('================================================');
@@ -134,8 +155,7 @@ class CustomModelVideoChatService {
       */
       console.log('[STEP 3/5] Loading metadata...');
 
-      // Note: We might want to pass the specific videoId/filename here
-      const metadata = await this.getMetadata();
+      const metadata = await this.getMetadata(metadataFile || this.defaultFile);
       const frames = metadata.frames || [];
 
       console.log(
@@ -241,6 +261,7 @@ FINAL RESPONSE:
       const answer =
         result.text ||
         'I could not generate a useful answer.';
+      usageService.logUsage({ userId, feature: 'video_custom_chat', model: GEMINI_MODEL, usageMetadata: result.usageMetadata });
 
       console.log('[DONE] Response generated.');
       console.log(
@@ -261,11 +282,8 @@ FINAL RESPONSE:
       };
     } catch (error) {
       console.error('[CHAT ERROR]', error.message);
-
-      return {
-        response:
-          'An internal error occurred while processing your request.',
-      };
+      // Let the controller return a real 5xx instead of masking failures as 200 (B14)
+      throw error;
     }
   }
 }
